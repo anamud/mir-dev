@@ -174,7 +174,6 @@ int pop_numa(struct mir_task_t** task)
     int found = 0;
     struct mir_sched_pol_t* sp = runtime->sched_pol;
     MIR_ASSERT(NULL != sp);
-    uint32_t num_queues = sp->num_queues;
     struct mir_worker_t* worker = mir_worker_get_context();
     MIR_ASSERT(NULL != worker);
     uint16_t node = runtime->arch->node_of(worker->cpu_id);
@@ -240,40 +239,39 @@ int pop_numa(struct mir_task_t** task)
 
 #if 1
     //MIR_RECORDER_STATE_BEGIN(MIR_STATE_TSTEAL);
-    uint16_t ctr = node + 1;
-    if (ctr == num_queues)
-        ctr = 0;
+    {
+        uint16_t alt_neighbors[runtime->arch->num_nodes];
+        uint16_t alt_count;
 
-    while (ctr != node) {
-        struct mir_queue_t* queue = sp->alt_queues[ctr];
-        MIR_ASSERT(NULL != queue);
-        if (mir_queue_size(queue) > 0) {
-            *task = NULL;
-            mir_queue_pop(queue, (void**)&(*task));
-            if (*task) {
-                // Update stats
-                if (runtime->enable_worker_stats == 1) {
-                    struct mir_mem_node_dist_t* dist = mir_task_get_mem_node_dist(*task, MIR_DATA_ACCESS_READ);
-                    if (dist) {
-                        (*task)->comm_cost = mir_mem_node_dist_get_comm_cost(dist, node);
-                        mir_worker_statistics_update_comm_cost(worker->statistics, (*task)->comm_cost);
+        for (int d = 1; d <= runtime->arch->diameter && found != 1; d++) {
+            alt_count = runtime->arch->vicinity_of(alt_neighbors, node, d);
+            for (int i = 0; i < alt_count; i++) {
+                struct mir_queue_t* queue = sp->alt_queues[alt_neighbors[i]];
+                MIR_ASSERT(NULL != queue);
+                if (mir_queue_size(queue) > 0) {
+                    *task = NULL;
+                    mir_queue_pop(queue, (void**)&(*task));
+                    if (*task) {
+                        // Update stats
+                        if (runtime->enable_worker_stats == 1) {
+                            struct mir_mem_node_dist_t* dist = mir_task_get_mem_node_dist(*task, MIR_DATA_ACCESS_READ);
+                            if (dist) {
+                                (*task)->comm_cost = mir_mem_node_dist_get_comm_cost(dist, node);
+                                mir_worker_statistics_update_comm_cost(worker->statistics, (*task)->comm_cost);
+                            }
+
+                            worker->statistics->num_tasks_stolen++;
+                        }
+
+                        __sync_fetch_and_sub(&g_num_tasks_waiting, 1);
+                        T_DBG("St", *task);
+
+                        found = 1;
+                        break;
                     }
-
-                    worker->statistics->num_tasks_stolen++;
                 }
-
-                __sync_fetch_and_sub(&g_num_tasks_waiting, 1);
-                T_DBG("St", *task);
-
-                found = 1;
-                break;
             }
         }
-
-        // Incremenet counter and wrap around
-        ctr++;
-        if (ctr == num_queues)
-            ctr = 0;
     }
 
 //MIR_RECORDER_STATE_END(NULL, 0);
