@@ -132,7 +132,7 @@ void mir_mem_node_dist_get_stat(struct mir_mem_node_dist_stat_t* stat, const str
     double sum_dsq = 0;
     for (int i = 0; i < runtime->arch->num_nodes; i++) {
         double diff = ((double)(dist->buf[i]) - stat->mean);
-        sum_dsq = (diff * diff);
+        sum_dsq += (diff * diff);
     }
     stat->sd = sqrt(sum_dsq / (runtime->arch->num_nodes));
 } /*}}}*/
