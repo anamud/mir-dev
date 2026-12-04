@@ -96,7 +96,7 @@ int push_numa(struct mir_worker_t* this_worker, struct mir_task_t* task)
 { /*{{{*/
     MIR_ASSERT(NULL != task);
 
-    struct mir_worker_t* least_cost_worker = NULL;
+    uint16_t target_node = runtime->arch->node_of(this_worker->cpu_id);
     MIR_ASSERT(NULL != this_worker);
     int push_to_alt_queue = 0;
     int pushed = 1;
@@ -108,49 +108,41 @@ int push_numa(struct mir_worker_t* this_worker, struct mir_task_t* task)
     if (dist) {
         if (is_data_dist_significant(dist) == 0) {
             /*MIR_LOG_INFO("Task %" MIR_FORMSPEC_UL " ignored.", task->id.uid);*/
-            least_cost_worker = this_worker;
             push_to_alt_queue = 1;
             if (runtime->enable_worker_stats == 1)
-                task->comm_cost = mir_mem_node_dist_get_comm_cost(dist, runtime->arch->node_of(least_cost_worker->cpu_id));
+                task->comm_cost = mir_mem_node_dist_get_comm_cost(dist, target_node);
         }
         else {
-            uint16_t prev_node = runtime->arch->num_nodes + 1;
             unsigned long least_comm_cost = -1;
             int bias = this_worker->bias;
-            int i = bias;
+            uint16_t node_bias = runtime->arch->node_of(runtime->workers[bias].cpu_id);
+            uint16_t node = node_bias;
             do {
-                struct mir_worker_t* worker = &runtime->workers[i];
-                MIR_ASSERT(NULL != worker);
-                uint16_t node = runtime->arch->node_of(worker->cpu_id);
-                if (node != prev_node) {
-                    prev_node = node;
-                    unsigned long comm_cost = mir_mem_node_dist_get_comm_cost(dist, node);
-                    if (comm_cost < least_comm_cost) {
-                        least_comm_cost = comm_cost;
-                        least_cost_worker = worker;
-                    }
+                unsigned long comm_cost = mir_mem_node_dist_get_comm_cost(dist, node);
+                if (comm_cost < least_comm_cost) {
+                    least_comm_cost = comm_cost;
+                    target_node = node;
                 }
-                i = (i + 1) % runtime->num_workers;
-            } while (i != bias);
+                node = (node + 1) % runtime->arch->num_nodes;
+            } while (node != node_bias);
             mir_worker_update_bias(this_worker);
 
             if (runtime->enable_worker_stats == 1)
                 task->comm_cost = least_comm_cost;
 
-            /*MIR_LOG_INFO("Task %" MIR_FORMSPEC_UL " scheduled on node %d.", task->id.uid, runtime->arch->node_of(least_cost_worker->cpu_id));*/
+            /*MIR_LOG_INFO("Task %" MIR_FORMSPEC_UL " scheduled on node %d.", task->id.uid, target_node);*/
         }
     }
     else {
-        least_cost_worker = this_worker;
         push_to_alt_queue = 1;
     }
 
     // Push task to worker's queue
     struct mir_task_queue_t* queue;
     if (push_to_alt_queue == 1)
-        queue = (struct mir_task_queue_t *)runtime->sched_pol->alt_queues[runtime->arch->node_of(least_cost_worker->cpu_id)];
+        queue = (struct mir_task_queue_t *)runtime->sched_pol->alt_queues[target_node];
     else
-        queue = (struct mir_task_queue_t *)runtime->sched_pol->queues[runtime->arch->node_of(least_cost_worker->cpu_id)];
+        queue = (struct mir_task_queue_t *)runtime->sched_pol->queues[target_node];
     MIR_ASSERT(NULL != queue);
     if (0 == mir_task_queue_push(queue, (void*)task)) {
 #ifdef MIR_INLINE_TASK_IF_QUEUE_FULL
@@ -164,7 +156,7 @@ int push_numa(struct mir_worker_t* this_worker, struct mir_task_t* task)
 #endif
     }
     else {
-        //MIR_LOG_INFO("Task scheduled on worker %d.", least_cost_worker->id);
+        //MIR_LOG_INFO("Task scheduled on node %d.", target_node);
         __sync_fetch_and_add(&g_num_tasks_waiting, 1);
 
         // Update stats
