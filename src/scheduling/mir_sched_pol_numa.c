@@ -96,7 +96,7 @@ int push_numa(struct mir_worker_t* this_worker, struct mir_task_t* task)
 { /*{{{*/
     MIR_ASSERT(NULL != task);
 
-    struct mir_worker_t* least_cost_worker = NULL;
+    uint16_t target_node = runtime->arch->node_of(this_worker->cpu_id);
     MIR_ASSERT(NULL != this_worker);
     int push_to_alt_queue = 0;
     int pushed = 1;
@@ -108,49 +108,41 @@ int push_numa(struct mir_worker_t* this_worker, struct mir_task_t* task)
     if (dist) {
         if (is_data_dist_significant(dist) == 0) {
             /*MIR_LOG_INFO("Task %" MIR_FORMSPEC_UL " ignored.", task->id.uid);*/
-            least_cost_worker = this_worker;
             push_to_alt_queue = 1;
             if (runtime->enable_worker_stats == 1)
-                task->comm_cost = mir_mem_node_dist_get_comm_cost(dist, runtime->arch->node_of(least_cost_worker->cpu_id));
+                task->comm_cost = mir_mem_node_dist_get_comm_cost(dist, target_node);
         }
         else {
-            uint16_t prev_node = runtime->arch->num_nodes + 1;
             unsigned long least_comm_cost = -1;
             int bias = this_worker->bias;
-            int i = bias;
+            uint16_t node_bias = runtime->arch->node_of(runtime->workers[bias].cpu_id);
+            uint16_t node = node_bias;
             do {
-                struct mir_worker_t* worker = &runtime->workers[i];
-                MIR_ASSERT(NULL != worker);
-                uint16_t node = runtime->arch->node_of(worker->cpu_id);
-                if (node != prev_node) {
-                    prev_node = node;
-                    unsigned long comm_cost = mir_mem_node_dist_get_comm_cost(dist, node);
-                    if (comm_cost < least_comm_cost) {
-                        least_comm_cost = comm_cost;
-                        least_cost_worker = worker;
-                    }
+                unsigned long comm_cost = mir_mem_node_dist_get_comm_cost(dist, node);
+                if (comm_cost < least_comm_cost) {
+                    least_comm_cost = comm_cost;
+                    target_node = node;
                 }
-                i = (i + 1) % runtime->num_workers;
-            } while (i != bias);
+                node = (node + 1) % runtime->arch->num_nodes;
+            } while (node != node_bias);
             mir_worker_update_bias(this_worker);
 
             if (runtime->enable_worker_stats == 1)
                 task->comm_cost = least_comm_cost;
 
-            /*MIR_LOG_INFO("Task %" MIR_FORMSPEC_UL " scheduled on node %d.", task->id.uid, runtime->arch->node_of(least_cost_worker->cpu_id));*/
+            /*MIR_LOG_INFO("Task %" MIR_FORMSPEC_UL " scheduled on node %d.", task->id.uid, target_node);*/
         }
     }
     else {
-        least_cost_worker = this_worker;
         push_to_alt_queue = 1;
     }
 
     // Push task to worker's queue
     struct mir_task_queue_t* queue;
     if (push_to_alt_queue == 1)
-        queue = (struct mir_task_queue_t *)runtime->sched_pol->alt_queues[runtime->arch->node_of(least_cost_worker->cpu_id)];
+        queue = (struct mir_task_queue_t *)runtime->sched_pol->alt_queues[target_node];
     else
-        queue = (struct mir_task_queue_t *)runtime->sched_pol->queues[runtime->arch->node_of(least_cost_worker->cpu_id)];
+        queue = (struct mir_task_queue_t *)runtime->sched_pol->queues[target_node];
     MIR_ASSERT(NULL != queue);
     if (0 == mir_task_queue_push(queue, (void*)task)) {
 #ifdef MIR_INLINE_TASK_IF_QUEUE_FULL
@@ -164,7 +156,7 @@ int push_numa(struct mir_worker_t* this_worker, struct mir_task_t* task)
 #endif
     }
     else {
-        //MIR_LOG_INFO("Task scheduled on worker %d.", least_cost_worker->id);
+        //MIR_LOG_INFO("Task scheduled on node %d.", target_node);
         __sync_fetch_and_add(&g_num_tasks_waiting, 1);
 
         // Update stats
@@ -182,7 +174,6 @@ int pop_numa(struct mir_task_t** task)
     int found = 0;
     struct mir_sched_pol_t* sp = runtime->sched_pol;
     MIR_ASSERT(NULL != sp);
-    uint32_t num_queues = sp->num_queues;
     struct mir_worker_t* worker = mir_worker_get_context();
     MIR_ASSERT(NULL != worker);
     uint16_t node = runtime->arch->node_of(worker->cpu_id);
@@ -248,40 +239,39 @@ int pop_numa(struct mir_task_t** task)
 
 #if 1
     //MIR_RECORDER_STATE_BEGIN(MIR_STATE_TSTEAL);
-    uint16_t ctr = node + 1;
-    if (ctr == num_queues)
-        ctr = 0;
+    {
+        uint16_t alt_neighbors[runtime->arch->num_nodes];
+        uint16_t alt_count;
 
-    while (ctr != node) {
-        struct mir_queue_t* queue = sp->alt_queues[ctr];
-        MIR_ASSERT(NULL != queue);
-        if (mir_queue_size(queue) > 0) {
-            *task = NULL;
-            mir_queue_pop(queue, (void**)&(*task));
-            if (*task) {
-                // Update stats
-                if (runtime->enable_worker_stats == 1) {
-                    struct mir_mem_node_dist_t* dist = mir_task_get_mem_node_dist(*task, MIR_DATA_ACCESS_READ);
-                    if (dist) {
-                        (*task)->comm_cost = mir_mem_node_dist_get_comm_cost(dist, node);
-                        mir_worker_statistics_update_comm_cost(worker->statistics, (*task)->comm_cost);
+        for (int d = 1; d <= runtime->arch->diameter && found != 1; d++) {
+            alt_count = runtime->arch->vicinity_of(alt_neighbors, node, d);
+            for (int i = 0; i < alt_count; i++) {
+                struct mir_queue_t* queue = sp->alt_queues[alt_neighbors[i]];
+                MIR_ASSERT(NULL != queue);
+                if (mir_queue_size(queue) > 0) {
+                    *task = NULL;
+                    mir_queue_pop(queue, (void**)&(*task));
+                    if (*task) {
+                        // Update stats
+                        if (runtime->enable_worker_stats == 1) {
+                            struct mir_mem_node_dist_t* dist = mir_task_get_mem_node_dist(*task, MIR_DATA_ACCESS_READ);
+                            if (dist) {
+                                (*task)->comm_cost = mir_mem_node_dist_get_comm_cost(dist, node);
+                                mir_worker_statistics_update_comm_cost(worker->statistics, (*task)->comm_cost);
+                            }
+
+                            worker->statistics->num_tasks_stolen++;
+                        }
+
+                        __sync_fetch_and_sub(&g_num_tasks_waiting, 1);
+                        T_DBG("St", *task);
+
+                        found = 1;
+                        break;
                     }
-
-                    worker->statistics->num_tasks_stolen++;
                 }
-
-                __sync_fetch_and_sub(&g_num_tasks_waiting, 1);
-                T_DBG("St", *task);
-
-                found = 1;
-                break;
             }
         }
-
-        // Incremenet counter and wrap around
-        ctr++;
-        if (ctr == num_queues)
-            ctr = 0;
     }
 
 //MIR_RECORDER_STATE_END(NULL, 0);
